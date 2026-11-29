@@ -614,7 +614,7 @@ object DeviceRepository {
                 deviceName = name ?: _state.value.deviceName,
                 firmware = firmware,
                 battery = battery ?: _state.value.battery,
-                modes = snapshot.modes,
+                modes = snapshot.modes.distinctBy { it.modeIdx },
                 currentModeIdx = snapshot.currentModeIdx,
                 favorites = snapshot.favorites,
                 widgetModeIds = widgetIds,
