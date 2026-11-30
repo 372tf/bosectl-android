@@ -1,6 +1,7 @@
 package eu.depau.bosectl.data
 
 import android.annotation.SuppressLint
+import android.bluetooth.BluetoothA2dp
 import android.bluetooth.BluetoothDevice
 import android.bluetooth.BluetoothManager
 import android.bluetooth.BluetoothProfile
@@ -28,6 +29,7 @@ import eu.depau.bosectl.bmap.parseDeviceList
 import eu.depau.bosectl.bmap.parseFavorites
 import eu.depau.bosectl.bmap.parseModeConfig
 import eu.depau.bosectl.widget.BoseWidget
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -152,11 +154,15 @@ object DeviceRepository {
     private lateinit var context: Context
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
     private val connectMutex = Mutex()
+    private val proxyMutex = Mutex()
     private var connection: BmapConnection? = null
     private var unsolicitedJob: Job? = null
     private var pollJob: Job? = null
     private var watchdogJob: Job? = null
     private var keepaliveJob: Job? = null
+
+    @Volatile
+    private var a2dpProxy: BluetoothA2dp? = null
 
     @Volatile
     private var lastAutoConnectAt = 0L
@@ -173,23 +179,65 @@ object DeviceRepository {
         if (!::context.isInitialized) context = appContext.applicationContext
     }
 
-    // ── OS-level Bluetooth helpers (shared by Repository, AclReceiver, Widget) ──
+    // ── OS-level Bluetooth A2DP helpers ──────────────────────────────────────
 
-    /** OSレベルで Bluetooth 接続中かどうかを判定する。 */
-    fun isDeviceConnected(device: BluetoothDevice): Boolean =
-        runCatching {
-            device.javaClass.getMethod("isConnected").invoke(device) as Boolean
-        }.getOrDefault(false)
+    fun clearA2dpProxy() {
+        a2dpProxy = null
+    }
 
-    /** 指定 MAC のデバイスが OS レベルで Bluetooth 接続中かどうかを判定する。 */
+    /** A2DP プロキシを取得して保持する（BTオフ時は null）。 */
     @SuppressLint("MissingPermission")
-    fun isDeviceConnected(context: Context, mac: String?): Boolean {
+    suspend fun ensureA2dpProxy(appContext: Context): BluetoothA2dp? {
+        val adapter = appContext.getSystemService(BluetoothManager::class.java)?.adapter
+            ?: return null
+        if (!adapter.isEnabled) {
+            a2dpProxy = null
+            return null
+        }
+        a2dpProxy?.let { return it }
+
+        return proxyMutex.withLock {
+            a2dpProxy?.let { return@withLock it }
+            val deferred = CompletableDeferred<BluetoothA2dp?>()
+            val listener = object : BluetoothProfile.ServiceListener {
+                override fun onServiceConnected(profile: Int, proxy: BluetoothProfile) {
+                    val a2dp = proxy as? BluetoothA2dp
+                    a2dpProxy = a2dp
+                    deferred.complete(a2dp)
+                }
+
+                override fun onServiceDisconnected(profile: Int) {
+                    a2dpProxy = null
+                }
+            }
+            if (!adapter.getProfileProxy(appContext.applicationContext, listener, BluetoothProfile.A2DP)) {
+                return@withLock null
+            }
+            withTimeoutOrNull(2000L) { deferred.await() }
+        }
+    }
+
+    /** 現在 A2DP 接続中（非アクティブ含む）のデバイス一覧を返す。 */
+    @SuppressLint("MissingPermission")
+    fun connectedA2dpDevicesSync(appContext: Context): List<BluetoothDevice> {
+        val adapter = appContext.getSystemService(BluetoothManager::class.java)?.adapter
+            ?: return emptyList()
+        if (!adapter.isEnabled) return emptyList()
+        return runCatching { a2dpProxy?.connectedDevices.orEmpty() }.getOrDefault(emptyList())
+    }
+
+    /** 指定 MAC のデバイスが A2DP 接続中かどうか（同期版・ウィジェット描画用）。 */
+    fun isAudioConnectedSync(appContext: Context, mac: String?): Boolean {
         if (mac == null) return false
-        val adapter = context.getSystemService(BluetoothManager::class.java)?.adapter
-            ?: return false
-        return runCatching {
-            isDeviceConnected(adapter.getRemoteDevice(mac))
-        }.getOrDefault(false)
+        return connectedA2dpDevicesSync(appContext)
+            .any { it.address.equals(mac, ignoreCase = true) }
+    }
+
+    /** 指定 MAC のデバイスが A2DP 接続中かどうか（suspend版）。 */
+    suspend fun isAudioConnected(appContext: Context, mac: String?): Boolean {
+        if (mac == null) return false
+        ensureA2dpProxy(appContext)
+        return isAudioConnectedSync(appContext, mac)
     }
 
     @SuppressLint("MissingPermission")
@@ -198,17 +246,13 @@ object DeviceRepository {
             device.name?.contains("Bose", ignoreCase = true) == true
         }.getOrDefault(false)
 
-    /** 現在 OS レベルで接続中のペアリング済み Bose 機器一覧を MAC 順で返す。 */
+    /** 現在 A2DP 接続中の Bose 機器一覧を MAC 順で返す（非アクティブ含む）。 */
     @SuppressLint("MissingPermission")
-    fun findConnectedBoseDevices(context: Context): List<BluetoothDevice> {
-        val adapter = context.getSystemService(BluetoothManager::class.java)?.adapter
-            ?: return emptyList()
-        return runCatching {
-            adapter.bondedDevices
-                ?.filter { isBoseDevice(it) && isDeviceConnected(it) }
-                ?.sortedBy { it.address }
-                .orEmpty()
-        }.getOrDefault(emptyList())
+    suspend fun findConnectedBoseDevices(appContext: Context): List<BluetoothDevice> {
+        ensureA2dpProxy(appContext)
+        return connectedA2dpDevicesSync(appContext)
+            .filter { isBoseDevice(it) }
+            .sortedBy { it.address }
     }
 
     suspend fun savedDeviceMac(): String? =
@@ -375,16 +419,14 @@ object DeviceRepository {
         refresh()
     }
 
-    fun onDeviceDisappeared() = disconnect()
+    suspend fun onDeviceDisappeared() {
+        disconnect(updateCache = false)
+        persistWidgetCache()
+    }
 
     /**
      * Connect + refresh only if the earbuds are actually reachable — app launch
      * must not spin on "connecting" when they're away.
-     *
-     * A classic link means RFCOMM is available. Failing that, a *recent BLE
-     * sighting* means the LE transport is worth a try even with no classic link,
-     * which is how the app can show state while the earbuds play to another
-     * device. With neither, don't touch the radio.
      */
     fun autoConnectIfAvailable() = runAsync {
         if (state.value.connected) {
@@ -398,22 +440,17 @@ object DeviceRepository {
     /**
      * A nearby sighting is only useful if something acts on it: connect over LE
      * so state and the widget go live while the earbuds play to another device.
-     *
-     * Rate-limited because advertisements arrive every couple of seconds, and
-     * strictly [automatic] so it can never take the audio (see [linkOrder]).
      */
     private suspend fun autoConnectOnSighting() {
         if (state.value.connected || state.value.busy) return
         if (connection?.isConnected == true) return
         if (savedDeviceMac() == null) return
-        // Nothing to try: the only permitted transport needs a link we don't have.
         if (linkOrder(linkPreference(), classicUsable(automatic = true), automatic = true)
                 .isEmpty()
         ) return
         val now = System.currentTimeMillis()
         if (now - lastAutoConnectAt < AUTO_CONNECT_RETRY_MS) return
         lastAutoConnectAt = now
-        // Bounded: this runs while a broadcast receiver is held open.
         withTimeoutOrNull(AUTO_CONNECT_BUDGET_MS) {
             runCatching {
                 ensureConnected(automatic = true)
@@ -447,13 +484,7 @@ object DeviceRepository {
     }
 
     /**
-     * The earbuds hang up an idle LE link after ~40 s — `newState=0` with
-     * `status=19`, `GATT_CONN_TERMINATE_PEER_USER`. Once `[9.2]` is subscribed we
-     * have nothing to send, so a quiet link gets reaped and the widget goes stale.
-     *
-     * So poke it with the most inert GET there is: `[0.1]` BMAP version is a
-     * constant string, reads nothing, and changes nothing.
-     *
+     * The earbuds hang up an idle LE link after ~40 s. Poke it with [0.1] GET.
      * Classic needs none of this — that link is held up by the audio connection.
      */
     private fun startKeepalive(link: LinkLayer) {
@@ -495,13 +526,6 @@ object DeviceRepository {
                 val prefs = context.dataStore.data.first()
                 val knownProduct = prefs[Prefs.DEVICE_BLE_PRODUCT_ID]
 
-                // An address match is proof. Otherwise fall back to "same model
-                // as ours", which is all the advertisement offers: the rotating
-                // address is Bose's own resolvable scheme, not a standard RPA we
-                // could resolve with an IRK.
-                // ponytail: another set of the same model in range would count as
-                // ours. Harmless for a presence hint — it only ever causes an LE
-                // connect attempt that then fails.
                 val exact = sightings.firstOrNull { it.first.equals(saved, ignoreCase = true) }
                 val match = exact
                     ?: sightings.firstOrNull { it.second.bleProductId == knownProduct }
@@ -516,7 +540,6 @@ object DeviceRepository {
                     lastSeenAt = System.currentTimeMillis(),
                     lastSeenAvailable = match.second.availableToConnect,
                 )
-                // The point of detecting them: go live without being asked.
                 autoConnectOnSighting()
             } finally {
                 onDone()
@@ -552,11 +575,8 @@ object DeviceRepository {
     }
 
     /**
-     * May this connect reach for RFCOMM? The classic link must be up, and an
-     * [automatic] connect must additionally never be the thing that triggers
-     * classic authentication or pairing — a secure RFCOMM connect before the
-     * system authenticated the link is exactly what fed the chime/unpair storm
-     * (see CLAUDE.md). Bonded + A2DP connected means auth already happened.
+     * May this connect reach for RFCOMM? This device's A2DP link must be up,
+     * and an [automatic] connect requires the device to be bonded.
      */
     @SuppressLint("MissingPermission")
     private suspend fun classicUsable(automatic: Boolean): Boolean {
@@ -565,31 +585,14 @@ object DeviceRepository {
         val mac = savedDeviceMac() ?: return false
         val adapter = context.getSystemService(BluetoothManager::class.java)?.adapter
             ?: return false
-        if (adapter.getRemoteDevice(mac).bondState != BluetoothDevice.BOND_BONDED) return false
-        // ponytail: adapter-wide A2DP state, not per-device — there is one saved
-        // device in practice. Go per-device via getProfileProxy if that changes.
-        return adapter.getProfileConnectionState(BluetoothProfile.A2DP) ==
-                BluetoothProfile.STATE_CONNECTED
+        return adapter.getRemoteDevice(mac).bondState == BluetoothDevice.BOND_BONDED
     }
 
-    @SuppressLint("MissingPermission")
-    private suspend fun isAclUp(): Boolean {
-        val mac = savedDeviceMac() ?: return false
-        val adapter = context.getSystemService(BluetoothManager::class.java)?.adapter
-            ?: return false
-        val device = adapter.getRemoteDevice(mac)
-        return runCatching {
-            device.javaClass.getMethod("isConnected").invoke(device) as Boolean
-        }.getOrElse {
-            adapter.getProfileConnectionState(BluetoothProfile.A2DP) ==
-                    BluetoothProfile.STATE_CONNECTED
-        }
-    }
+    private suspend fun isAclUp(): Boolean =
+        isAudioConnected(context, savedDeviceMac())
 
     /**
      * Fallback for devices that refuse the [9.2] notification subscription.
-     * When the subscription works — verified on QC Ultra Earbuds — the device
-     * pushes [31.3]/[31.10] immediately and this never runs.
      */
     private fun startPolling() {
         if (pollJob?.isActive == true) return
@@ -657,8 +660,6 @@ object DeviceRepository {
                 touchControls = touch ?: _state.value.touchControls,
                 lastError = null,
             )
-            // Non-fatal: the device list is a nice-to-have next to modes and
-            // battery, and it must not fail the whole refresh.
             runCatching { loadDevices(conn) }
                 .onFailure { Log.d(TAG, "Device list refresh failed: ${it.message}") }
         } catch (e: Exception) {
@@ -670,15 +671,8 @@ object DeviceRepository {
 
     // ── Paired devices [4.4]/[4.5]/[5.1] ─────────────────────────────────────
 
-    /**
-     * Fold a fresh [4.4] list into state. Synchronous by design: this also runs
-     * from the unsolicited collector, which must never touch the transport (see
-     * [onUnsolicited]). Names for unseen MACs arrive later via [fillDeviceNames].
-     */
     private fun mergeDeviceList(entries: List<Pair<String, Boolean>>) {
         val merged = mergePairedDevices(_state.value.pairedDevices, entries)
-        // A pending action is finished the moment the device reports the state
-        // it was asked for — this frame is the acknowledgement.
         val stillPending = _state.value.pendingDevices.filterNot { (mac, target) ->
             merged.any { it.mac == mac && it.connected == target }
         }
@@ -689,8 +683,6 @@ object DeviceRepository {
         _state.value = _state.value.copy(
             pendingDevices = _state.value.pendingDevices + (mac to target)
         )
-        // Backstop: a connect to a device that never answers would otherwise
-        // spin forever, since there is no failure frame to react to.
         scope.launch {
             delay(DEVICE_ACTION_TIMEOUT_MS)
             clearPending(mac)
@@ -704,11 +696,6 @@ object DeviceRepository {
         )
     }
 
-    /**
-     * Read [4.5] for devices we have no name for. Names don't change, so this
-     * costs one GET each on first sight and nothing thereafter — which is what
-     * keeps a refresh down to one [4.4] plus one [5.1].
-     */
     private suspend fun fillDeviceNames(conn: BmapConnection) {
         val missing = _state.value.pairedDevices
             .filter { it.name.isEmpty() }
@@ -749,10 +736,6 @@ object DeviceRepository {
         loadDevices(conn)
     }
 
-    /**
-     * [4.1] acks with PROCESSING and the link comes up a few seconds later, so
-     * there is nothing useful to read here — the [4.4] push reports the result.
-     */
     suspend fun connectSource(mac: String) = action { conn ->
         markPending(mac, target = true)
         try {
@@ -829,7 +812,6 @@ object DeviceRepository {
     suspend fun setMode(idx: Int) = action { conn ->
         conn.setMode(idx)
         _state.value = _state.value.copy(currentModeIdx = idx)
-        // Switching modes also changes the live audio settings; re-read them.
         runCatching { conn.audioSettings() }.getOrNull()?.let {
             _state.value = _state.value.copy(audioSettings = it)
         }
@@ -841,10 +823,6 @@ object DeviceRepository {
 
     suspend fun setAnc(enabled: Boolean) = updateAudioSettings { it.copy(ancToggle = enabled) }
 
-    /**
-     * Nudge the noise-cancelling level by [delta] steps on the *display* scale
-     * (positive = more cancelling). The wire scale is inverted.
-     */
     suspend fun adjustCnc(delta: Int) = updateAudioSettings {
         it.copy(cncLevel = (it.cncLevel - delta).coerceIn(0, 10))
     }
@@ -903,7 +881,6 @@ object DeviceRepository {
 
     suspend fun deleteProfile(slot: Int) = action { conn ->
         conn.deleteMode(slot)
-        // Deleted slots shouldn't stay starred
         _state.value.favorites?.let { fav ->
             if (slot in fav.starred) conn.setFavorites(fav.copy(starred = fav.starred - slot))
         }
@@ -930,7 +907,6 @@ object DeviceRepository {
             }
             s.touchControls?.let { prefs[Prefs.CACHE_TOUCH] = it }
             s.battery?.let { b ->
-                // Stored per cell so the widget can pair each with its icon.
                 b.left?.let { prefs[Prefs.CACHE_BAT_LEFT] = it }
                 b.right?.let { prefs[Prefs.CACHE_BAT_RIGHT] = it }
                 b.case?.let { prefs[Prefs.CACHE_BAT_CASE] = it }
