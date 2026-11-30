@@ -6,24 +6,24 @@ import android.bluetooth.BluetoothManager
 import android.bluetooth.BluetoothProfile
 import android.content.Context
 import android.util.Log
-import eu.depau.bosectl.bmap.BmapTransport
 import androidx.datastore.preferences.core.edit
 import androidx.glance.appwidget.updateAll
 import eu.depau.bosectl.bmap.AudioSettings
 import eu.depau.bosectl.bmap.BatteryStatus
-import eu.depau.bosectl.bmap.BoseAdvertisement
 import eu.depau.bosectl.bmap.BmapConnection
 import eu.depau.bosectl.bmap.BmapException
+import eu.depau.bosectl.bmap.BmapTransport
+import eu.depau.bosectl.bmap.BoseAdvertisement
 import eu.depau.bosectl.bmap.Favorites
 import eu.depau.bosectl.bmap.ModeConfig
 import eu.depau.bosectl.bmap.Op
 import eu.depau.bosectl.bmap.PairedDevice
 import eu.depau.bosectl.bmap.Spatial
 import eu.depau.bosectl.bmap.bmapPacket
+import eu.depau.bosectl.bmap.mergePairedDevices
 import eu.depau.bosectl.bmap.parseActiveSource
 import eu.depau.bosectl.bmap.parseAudioSettings
 import eu.depau.bosectl.bmap.parseBattery
-import eu.depau.bosectl.bmap.mergePairedDevices
 import eu.depau.bosectl.bmap.parseDeviceList
 import eu.depau.bosectl.bmap.parseFavorites
 import eu.depau.bosectl.bmap.parseModeConfig
@@ -31,8 +31,8 @@ import eu.depau.bosectl.widget.BoseWidget
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
-import kotlinx.coroutines.delay
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -116,6 +116,7 @@ data class BoseState(
 
     val currentMode: ModeConfig?
         get() = modes.firstOrNull { it.modeIdx == currentModeIdx }
+
     /**
      * Connected devices, this one first, then whichever is playing.
      * [4.4]'s own order is not stable between reads, so imposing one here stops
@@ -170,6 +171,44 @@ object DeviceRepository {
 
     fun init(appContext: Context) {
         if (!::context.isInitialized) context = appContext.applicationContext
+    }
+
+    // ── OS-level Bluetooth helpers (shared by Repository, AclReceiver, Widget) ──
+
+    /** OSレベルで Bluetooth 接続中かどうかを判定する。 */
+    fun isDeviceConnected(device: BluetoothDevice): Boolean =
+        runCatching {
+            device.javaClass.getMethod("isConnected").invoke(device) as Boolean
+        }.getOrDefault(false)
+
+    /** 指定 MAC のデバイスが OS レベルで Bluetooth 接続中かどうかを判定する。 */
+    @SuppressLint("MissingPermission")
+    fun isDeviceConnected(context: Context, mac: String?): Boolean {
+        if (mac == null) return false
+        val adapter = context.getSystemService(BluetoothManager::class.java)?.adapter
+            ?: return false
+        return runCatching {
+            isDeviceConnected(adapter.getRemoteDevice(mac))
+        }.getOrDefault(false)
+    }
+
+    @SuppressLint("MissingPermission")
+    fun isBoseDevice(device: BluetoothDevice): Boolean =
+        runCatching {
+            device.name?.contains("Bose", ignoreCase = true) == true
+        }.getOrDefault(false)
+
+    /** 現在 OS レベルで接続中のペアリング済み Bose 機器一覧を MAC 順で返す。 */
+    @SuppressLint("MissingPermission")
+    fun findConnectedBoseDevices(context: Context): List<BluetoothDevice> {
+        val adapter = context.getSystemService(BluetoothManager::class.java)?.adapter
+            ?: return emptyList()
+        return runCatching {
+            adapter.bondedDevices
+                ?.filter { isBoseDevice(it) && isDeviceConnected(it) }
+                ?.sortedBy { it.address }
+                .orEmpty()
+        }.getOrDefault(emptyList())
     }
 
     suspend fun savedDeviceMac(): String? =
@@ -539,10 +578,6 @@ object DeviceRepository {
         val adapter = context.getSystemService(BluetoothManager::class.java)?.adapter
             ?: return false
         val device = adapter.getRemoteDevice(mac)
-        // ponytail: hidden-but-ubiquitous BluetoothDevice.isConnected(). If the
-        // reflection ever gets blocked, fall back to "is any A2DP sink connected"
-        // — coarser, but connecting must never be something the app does on its
-        // own initiative, so guessing "yes" is the wrong default.
         return runCatching {
             device.javaClass.getMethod("isConnected").invoke(device) as Boolean
         }.getOrElse {
@@ -675,19 +710,11 @@ object DeviceRepository {
      * keeps a refresh down to one [4.4] plus one [5.1].
      */
     private suspend fun fillDeviceNames(conn: BmapConnection) {
-        // Connected first: the transport serialises requests, so with six known
-        // devices the tail takes a couple of seconds. The Home section only
-        // shows connected ones, and until a name lands the row reads as a raw
-        // MAC — so resolve those two before the four nobody is looking at.
         val missing = _state.value.pairedDevices
             .filter { it.name.isEmpty() }
             .sortedByDescending { it.connected }
-        // Applied one at a time rather than in a batch at the end, so the two
-        // rows on Home stop reading as raw MACs as soon as their own [4.5]
-        // lands instead of waiting for the whole list.
         for (target in missing) {
             val info = runCatching { conn.deviceInfo(target.mac) }.getOrNull() ?: continue
-            // Re-read state each pass: the list can change while we read.
             _state.value = _state.value.copy(
                 pairedDevices = _state.value.pairedDevices.map { device ->
                     if (device.mac != info.mac) device
@@ -759,11 +786,6 @@ object DeviceRepository {
                 }
             packet.matches(BmapConnection.Addr.BATTERY) ->
                 _state.value = s.copy(battery = parseBattery(packet.payload))
-            // Pushed on every connect/disconnect once block 4 is subscribed —
-            // this is what makes the device list live. Merge synchronously and
-            // hand any name lookup to the repository scope: this collector runs
-            // while the transport's request mutex may be held, so calling the
-            // device from here can deadlock once the push buffer fills.
             packet.matches(BmapConnection.Addr.DEV_LIST) -> {
                 mergeDeviceList(parseDeviceList(packet.payload))
                 if (_state.value.pairedDevices.any { it.name.isEmpty() }) {
@@ -826,9 +848,6 @@ object DeviceRepository {
     suspend fun adjustCnc(delta: Int) = updateAudioSettings {
         it.copy(cncLevel = (it.cncLevel - delta).coerceIn(0, 10))
     }
-
-    // No setWind: [31.10] rejects wind-block writes with Runtime error 8 on the
-    // QC Ultra Earbuds; wind block is only configurable per-profile via [31.6].
 
     private suspend fun updateAudioSettings(transform: (AudioSettings) -> AudioSettings) =
         action { conn ->
