@@ -1,8 +1,6 @@
 package eu.depau.bosectl.widget
 
 import android.annotation.SuppressLint
-import android.bluetooth.BluetoothDevice
-import android.bluetooth.BluetoothManager
 import android.content.Context
 import android.util.Log
 import androidx.glance.GlanceId
@@ -76,24 +74,11 @@ class AdjustCncAction : ActionCallback {
 
 /** 接続中のBoseデバイスへ即座に切り替えるアクション */
 class SwitchDeviceAction : ActionCallback {
-    private fun isDeviceConnected(device: BluetoothDevice): Boolean =
-        runCatching {
-            device.javaClass.getMethod("isConnected").invoke(device) as Boolean
-        }.getOrDefault(false)
-
     @SuppressLint("MissingPermission")
     override suspend fun onAction(context: Context, glanceId: GlanceId, parameters: ActionParameters) {
         run(context, "switchDevice") {
-            val adapter = context.getSystemService(BluetoothManager::class.java)?.adapter
-                ?: return@run
             val currentMac = DeviceRepository.savedDeviceMac()
-            val connectedBoseDevices = adapter.bondedDevices
-                ?.filter { device ->
-                    device.name?.contains("Bose", ignoreCase = true) == true &&
-                        isDeviceConnected(device)
-                }
-                ?.sortedBy { it.address }
-                .orEmpty()
+            val connectedBoseDevices = DeviceRepository.findConnectedBoseDevices(context)
 
             if (connectedBoseDevices.isEmpty()) {
                 Log.w(TAG, "No connected Bose device found")
