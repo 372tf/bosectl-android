@@ -20,6 +20,7 @@ import androidx.glance.GlanceModifier
 import androidx.glance.GlanceTheme
 import androidx.glance.Image
 import androidx.glance.ImageProvider
+import androidx.glance.LocalContext
 import androidx.glance.LocalSize
 import androidx.glance.action.Action
 import androidx.glance.action.ActionParameters
@@ -37,8 +38,8 @@ import androidx.glance.background
 import androidx.glance.layout.Alignment
 import androidx.glance.layout.Column
 import androidx.glance.layout.Row
-import androidx.glance.layout.Spacer
 import androidx.glance.layout.RowScope
+import androidx.glance.layout.Spacer
 import androidx.glance.layout.fillMaxHeight
 import androidx.glance.layout.fillMaxSize
 import androidx.glance.layout.fillMaxWidth
@@ -54,9 +55,10 @@ import androidx.glance.unit.ColorProvider
 import eu.depau.bosectl.R
 import eu.depau.bosectl.bmap.Prompt
 import eu.depau.bosectl.data.CachedMode
+import eu.depau.bosectl.data.DeviceRepository
+import eu.depau.bosectl.data.LinkLayer
 import eu.depau.bosectl.data.Prefs
 import eu.depau.bosectl.data.dataStore
-import eu.depau.bosectl.data.LinkLayer
 import eu.depau.bosectl.data.decodeCachedModes
 import eu.depau.bosectl.data.encodeCachedModes
 import eu.depau.bosectl.ui.MainActivity
@@ -162,6 +164,7 @@ class BoseWidget : GlanceAppWidget() {
 
     @Composable
     private fun WidgetContent(prefs: Preferences?) {
+        val context = LocalContext.current
         val size = LocalSize.current
         val is2x2 = size.width < TWO_BY_TWO_MAX_WIDTH && size.height >= 115.dp
         val compact = size.height < BUTTONS_MIN_HEIGHT
@@ -169,10 +172,14 @@ class BoseWidget : GlanceAppWidget() {
         val wideChips = size.width >= CHIP_ICON_MIN_WIDTH
         val is4x2 = !is2x2 && !compact && !showControls && size.width >= 300.dp
 
-        val connected = prefs?.get(Prefs.CACHE_CONNECTED) ?: false
+        val bmapConnected = prefs?.get(Prefs.CACHE_CONNECTED) ?: false
+        val btConnected = DeviceRepository.isDeviceConnected(context, prefs?.get(Prefs.DEVICE_MAC))
+        val connected = bmapConnected || btConnected
         val link = prefs?.get(Prefs.CACHE_LINK)
         val playingHere = prefs?.get(Prefs.CACHE_PLAYING_HERE) ?: false
-        val deviceName = if (connected) prefs?.get(Prefs.CACHE_DEVICE_NAME) ?: "Bose Control" else "Bose Control"
+        val deviceName =
+            if (connected) prefs?.get(Prefs.CACHE_DEVICE_NAME) ?: "Bose Control"
+            else "Bose Control"
         val battery = Battery(
             left = prefs?.get(Prefs.CACHE_BAT_LEFT),
             right = prefs?.get(Prefs.CACHE_BAT_RIGHT),
@@ -212,13 +219,13 @@ class BoseWidget : GlanceAppWidget() {
                 val row2 = modes4.drop(2).take(2)
 
                 Spacer(GlanceModifier.defaultWeight())
-                ModeGridRow(row1, currentMode, connected, GlanceModifier.height(29.dp))
+                ModeGridRow(row1, currentMode, GlanceModifier.height(29.dp))
                 if (row2.isNotEmpty()) {
                     Spacer(GlanceModifier.height(5.dp))
-                    ModeGridRow(row2, currentMode, connected, GlanceModifier.height(29.dp))
+                    ModeGridRow(row2, currentMode, GlanceModifier.height(29.dp))
                 }
                 Spacer(GlanceModifier.height(6.dp))
-                CompactSpatialRow(spatial, connected, GlanceModifier.height(29.dp))
+                CompactSpatialRow(spatial, GlanceModifier.height(29.dp))
                 Spacer(GlanceModifier.height(2.dp))
                 return@Column
             }
@@ -226,7 +233,7 @@ class BoseWidget : GlanceAppWidget() {
             if (compact) {
                 Spacer(GlanceModifier.defaultWeight())
                 ModeChipRow(
-                    starred, currentMode, connected,
+                    starred, currentMode,
                     cols = modeSlots(size.width, MODE_CHIP_MIN_WIDTH),
                     showIcon = wideChips,
                     modifier = GlanceModifier.height(CHIP_HEIGHT),
@@ -237,7 +244,7 @@ class BoseWidget : GlanceAppWidget() {
             // 4x2 / 3x2 / 4x3 レイアウト
             Spacer(GlanceModifier.defaultWeight())
             ModeButtonRow(
-                starred, currentMode, connected,
+                starred, currentMode,
                 cols = modeSlots(size.width, MODE_BUTTON_MIN_WIDTH).let {
                     if (size.width >= WIDE_MIN_WIDTH) it else minOf(it, NARROW_MAX_MODES)
                 },
@@ -245,7 +252,7 @@ class BoseWidget : GlanceAppWidget() {
             )
             Spacer(GlanceModifier.height(if (is4x2) 9.dp else GAP))
             SpatialRow(
-                spatial, connected,
+                spatial,
                 modifier = GlanceModifier.height(SPATIAL_HEIGHT),
             )
 
@@ -270,7 +277,7 @@ class BoseWidget : GlanceAppWidget() {
                     )
                 }
                 Spacer(GlanceModifier.height(GAP))
-                CncRow(cnc, enabled = anc && connected)
+                CncRow(cnc, enabled = anc)
             }
         }
     }
@@ -280,13 +287,12 @@ class BoseWidget : GlanceAppWidget() {
     private fun ModeGridRow(
         modes: List<CachedMode>,
         currentMode: Int?,
-        connected: Boolean,
         modifier: GlanceModifier,
     ) {
         Row(modifier = modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
             modes.forEachIndexed { i, mode ->
                 if (i > 0) Spacer(GlanceModifier.width(4.dp))
-                val selected = connected && mode.idx == currentMode
+                val selected = mode.idx == currentMode
                 Row(
                     modifier = GlanceModifier
                         .defaultWeight()
@@ -312,7 +318,6 @@ class BoseWidget : GlanceAppWidget() {
     @Composable
     private fun CompactSpatialRow(
         spatial: Int,
-        connected: Boolean,
         modifier: GlanceModifier,
     ) {
         val options = listOf(
@@ -323,7 +328,7 @@ class BoseWidget : GlanceAppWidget() {
         Row(modifier = modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
             options.forEachIndexed { i, option ->
                 if (i > 0) Spacer(GlanceModifier.width(2.dp))
-                val selected = connected && spatial == option.first
+                val selected = spatial == option.first
                 Row(
                     modifier = GlanceModifier
                         .defaultWeight()
@@ -478,7 +483,6 @@ class BoseWidget : GlanceAppWidget() {
     private fun ModeChipRow(
         modes: List<CachedMode>,
         currentMode: Int?,
-        connected: Boolean,
         cols: Int,
         showIcon: Boolean,
         modifier: GlanceModifier,
@@ -486,7 +490,7 @@ class BoseWidget : GlanceAppWidget() {
         Row(modifier = modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
             visible(modes, cols).forEachIndexed { i, mode ->
                 if (i > 0) Spacer(GlanceModifier.width(4.dp))
-                val selected = connected && mode.idx == currentMode
+                val selected = mode.idx == currentMode
                 Row(
                     modifier = GlanceModifier
                         .defaultWeight()
@@ -515,14 +519,13 @@ class BoseWidget : GlanceAppWidget() {
     private fun ModeButtonRow(
         modes: List<CachedMode>,
         currentMode: Int?,
-        connected: Boolean,
         cols: Int,
         modifier: GlanceModifier,
     ) {
         Row(modifier = modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
             visible(modes, cols).forEachIndexed { i, mode ->
                 if (i > 0) Spacer(GlanceModifier.width(4.dp))
-                val selected = connected && mode.idx == currentMode
+                val selected = mode.idx == currentMode
                 Column(
                     modifier = GlanceModifier
                         .defaultWeight()
@@ -548,7 +551,6 @@ class BoseWidget : GlanceAppWidget() {
     @Composable
     private fun SpatialRow(
         spatial: Int,
-        connected: Boolean,
         modifier: GlanceModifier,
     ) {
         val options = listOf(
@@ -559,7 +561,7 @@ class BoseWidget : GlanceAppWidget() {
         Row(modifier = modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
             options.forEachIndexed { i, option ->
                 if (i > 0) Spacer(GlanceModifier.width(6.dp))
-                val selected = connected && spatial == option.first
+                val selected = spatial == option.first
                 Row(
                     modifier = GlanceModifier
                         .defaultWeight()
