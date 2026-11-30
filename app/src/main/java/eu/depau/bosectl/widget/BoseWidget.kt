@@ -146,6 +146,7 @@ class BoseWidget : GlanceAppWidget() {
     override val sizeMode = SizeMode.Exact
 
     override suspend fun provideGlance(context: Context, id: GlanceId) {
+        DeviceRepository.ensureA2dpProxy(context)
         val initial = runCatching { context.dataStore.data.first() }.getOrNull()
         provideContent {
             val prefs by context.dataStore.data.collectAsState(initial)
@@ -159,11 +160,11 @@ class BoseWidget : GlanceAppWidget() {
         val cached = runCatching { context.dataStore.data.first() }.getOrNull()
         val prefs = cached?.takeIf { decodeCachedModes(it[Prefs.CACHE_STARRED]).isNotEmpty() }
             ?: PREVIEW_PREFS
-        provideContent { GlanceTheme { WidgetContent(prefs) } }
+        provideContent { GlanceTheme { WidgetContent(prefs, isPreview = true) } }
     }
 
     @Composable
-    private fun WidgetContent(prefs: Preferences?) {
+    private fun WidgetContent(prefs: Preferences?, isPreview: Boolean = false) {
         val context = LocalContext.current
         val size = LocalSize.current
         val is2x2 = size.width < TWO_BY_TWO_MAX_WIDTH && size.height >= 115.dp
@@ -172,9 +173,11 @@ class BoseWidget : GlanceAppWidget() {
         val wideChips = size.width >= CHIP_ICON_MIN_WIDTH
         val is4x2 = !is2x2 && !compact && !showControls && size.width >= 300.dp
 
-        val bmapConnected = prefs?.get(Prefs.CACHE_CONNECTED) ?: false
-        val btConnected = DeviceRepository.isDeviceConnected(context, prefs?.get(Prefs.DEVICE_MAC))
-        val connected = bmapConnected || btConnected
+        val connected = if (isPreview) {
+            prefs?.get(Prefs.CACHE_CONNECTED) ?: true
+        } else {
+            DeviceRepository.isAudioConnectedSync(context, prefs?.get(Prefs.DEVICE_MAC))
+        }
         val link = prefs?.get(Prefs.CACHE_LINK)
         val playingHere = prefs?.get(Prefs.CACHE_PLAYING_HERE) ?: false
         val deviceName =
