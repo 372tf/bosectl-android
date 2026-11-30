@@ -2,7 +2,6 @@ package eu.depau.bosectl.service
 
 import android.annotation.SuppressLint
 import android.bluetooth.BluetoothDevice
-import android.bluetooth.BluetoothManager
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
@@ -18,46 +17,6 @@ import kotlinx.coroutines.launch
  * so they wake the app) trigger connect/teardown for the selected device.
  */
 class AclReceiver : BroadcastReceiver() {
-
-    private fun isDeviceConnected(device: BluetoothDevice): Boolean =
-        runCatching {
-            device.javaClass.getMethod("isConnected").invoke(device) as Boolean
-        }.getOrDefault(false)
-
-    @SuppressLint("MissingPermission")
-    private fun isBoseDevice(device: BluetoothDevice): Boolean =
-        runCatching {
-            device.name?.contains("Bose", ignoreCase = true) == true
-        }.getOrDefault(false)
-
-    @SuppressLint("MissingPermission")
-    private fun isMacConnected(context: Context, mac: String): Boolean {
-        val adapter = context.getSystemService(BluetoothManager::class.java)?.adapter
-            ?: return false
-        return runCatching {
-            val device = adapter.getRemoteDevice(mac)
-            isDeviceConnected(device)
-        }.getOrDefault(false)
-    }
-
-    @SuppressLint("MissingPermission")
-    private fun findOtherConnectedBoseDevice(
-        context: Context,
-        excludedMac: String,
-    ): BluetoothDevice? {
-        val adapter = context.getSystemService(BluetoothManager::class.java)?.adapter
-            ?: return null
-        return runCatching {
-            adapter.bondedDevices
-                ?.filter { candidate ->
-                    !candidate.address.equals(excludedMac, ignoreCase = true) &&
-                        isBoseDevice(candidate) &&
-                        isDeviceConnected(candidate)
-                }
-                ?.sortedBy { it.address }
-                ?.firstOrNull()
-        }.getOrNull()
-    }
 
     @SuppressLint("MissingPermission")
     override fun onReceive(context: Context, intent: Intent) {
@@ -78,9 +37,9 @@ class AclReceiver : BroadcastReceiver() {
                         if (isSavedDevice) {
                             BoseConnectionService.start(context)
                         } else if (
-                            isBoseDevice(device) &&
+                            DeviceRepository.isBoseDevice(device) &&
                             !DeviceRepository.state.value.connected &&
-                            !isMacConnected(context, savedMac)
+                            !DeviceRepository.isDeviceConnected(context, savedMac)
                         ) {
                             val name = runCatching { device.name }.getOrNull()
                             Log.i(TAG, "Saved device offline; auto-switching to ${device.address}")
@@ -94,7 +53,12 @@ class AclReceiver : BroadcastReceiver() {
 
                     BluetoothDevice.ACTION_ACL_DISCONNECTED -> {
                         if (!isSavedDevice) return@launch
-                        val fallback = findOtherConnectedBoseDevice(context, device.address)
+                        // BLE片側だけの切断など、デバイスがまだ接続中なら無視する
+                        if (DeviceRepository.isDeviceConnected(device)) return@launch
+
+                        val fallback = DeviceRepository.findConnectedBoseDevices(context)
+                            .firstOrNull { !it.address.equals(device.address, ignoreCase = true) }
+
                         if (fallback != null) {
                             val name = runCatching { fallback.name }.getOrNull()
                             Log.i(TAG, "Active device disconnected; falling back to ${fallback.address}")
