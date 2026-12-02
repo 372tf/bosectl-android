@@ -43,6 +43,19 @@ class AclReceiver : BroadcastReceiver() {
                         }
                     }
 
+                    BluetoothDevice.ACTION_ACL_DISCONNECTED -> {
+                        val device = IntentCompat.getParcelableExtra(
+                            intent, BluetoothDevice.EXTRA_DEVICE, BluetoothDevice::class.java
+                        ) ?: return@launch
+                        val savedMac = DeviceRepository.savedDeviceMac() ?: return@launch
+                        if (!savedMac.equals(device.address, ignoreCase = true)) return@launch
+
+                        // A2DP切断イベントを取りこぼした場合の保険として確実に掃除する
+                        if (!DeviceRepository.isAudioConnected(context, savedMac)) {
+                            handleDisconnected(context, device.address)
+                        }
+                    }
+
                     BluetoothA2dp.ACTION_CONNECTION_STATE_CHANGED -> {
                         val device = IntentCompat.getParcelableExtra(
                             intent, BluetoothDevice.EXTRA_DEVICE, BluetoothDevice::class.java
@@ -54,6 +67,8 @@ class AclReceiver : BroadcastReceiver() {
                         when (profileState) {
                             BluetoothProfile.STATE_CONNECTED -> {
                                 DeviceRepository.ensureA2dpProxy(context)
+                                // OS側のconnectedDevicesに反映される前にBLEへ落ちるのを防ぐ
+                                delay(300)
                                 if (isSavedDevice) {
                                     BoseConnectionService.start(context)
                                 } else if (
@@ -72,26 +87,7 @@ class AclReceiver : BroadcastReceiver() {
 
                             BluetoothProfile.STATE_DISCONNECTED -> {
                                 if (!isSavedDevice) return@launch
-                                // A2DPプロキシ側に切断が反映されるまで少し待つ
-                                delay(300)
-
-                                val fallback = DeviceRepository.findConnectedBoseDevices(context)
-                                    .firstOrNull { !it.address.equals(device.address, ignoreCase = true) }
-
-                                if (fallback != null) {
-                                    val name = runCatching { fallback.name }.getOrNull()
-                                    Log.i(TAG, "Active device disconnected; falling back to ${fallback.address}")
-                                    DeviceRepository.setDevice(
-                                        mac = fallback.address,
-                                        displayName = name ?: "Switching...",
-                                    )
-                                    runCatching { DeviceRepository.refresh() }
-                                        .onFailure { Log.w(TAG, "Fallback refresh failed", it) }
-                                } else {
-                                    Log.i(TAG, "A2DP disconnected; closing BMAP connection")
-                                    DeviceRepository.onDeviceDisappeared()
-                                    BoseConnectionService.stop(context)
-                                }
+                                handleDisconnected(context, device.address)
                             }
                         }
                     }
@@ -99,6 +95,30 @@ class AclReceiver : BroadcastReceiver() {
             } finally {
                 pending.finish()
             }
+        }
+    }
+
+    @SuppressLint("MissingPermission")
+    private suspend fun handleDisconnected(context: Context, disconnectedMac: String) {
+        // A2DPプロキシ側に切断が反映されるまで少し待つ
+        delay(300)
+
+        val fallback = DeviceRepository.findConnectedBoseDevices(context)
+            .firstOrNull { !it.address.equals(disconnectedMac, ignoreCase = true) }
+
+        if (fallback != null) {
+            val name = runCatching { fallback.name }.getOrNull()
+            Log.i(TAG, "Active device disconnected; falling back to ${fallback.address}")
+            DeviceRepository.setDevice(
+                mac = fallback.address,
+                displayName = name ?: "Switching...",
+            )
+            runCatching { DeviceRepository.refresh() }
+                .onFailure { Log.w(TAG, "Fallback refresh failed", it) }
+        } else {
+            Log.i(TAG, "Device disconnected; closing BMAP connection")
+            DeviceRepository.onDeviceDisappeared()
+            BoseConnectionService.stop(context)
         }
     }
 
