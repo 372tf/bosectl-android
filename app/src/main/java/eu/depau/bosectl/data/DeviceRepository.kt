@@ -43,6 +43,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withTimeoutOrNull
+import java.util.concurrent.atomic.AtomicLong
 
 private const val TAG = "DeviceRepository"
 private const val POLL_FOREGROUND_MS = 2000L
@@ -155,6 +156,7 @@ object DeviceRepository {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
     private val connectMutex = Mutex()
     private val proxyMutex = Mutex()
+    private val connectGeneration = AtomicLong(0L)
     private var connection: BmapConnection? = null
     private var unsolicitedJob: Job? = null
     private var pollJob: Job? = null
@@ -238,6 +240,23 @@ object DeviceRepository {
         if (mac == null) return false
         ensureA2dpProxy(appContext)
         return isAudioConnectedSync(appContext, mac)
+    }
+
+    /** 互換用: OSレベルで Bluetooth 接続中かどうかを判定する。 */
+    fun isDeviceConnected(device: BluetoothDevice): Boolean =
+        runCatching {
+            device.javaClass.getMethod("isConnected").invoke(device) as Boolean
+        }.getOrDefault(false)
+
+    /** 互換用: 指定 MAC のデバイスが OS レベルで Bluetooth 接続中かどうかを判定する。 */
+    @SuppressLint("MissingPermission")
+    fun isDeviceConnected(appContext: Context, mac: String?): Boolean {
+        if (mac == null) return false
+        val adapter = appContext.getSystemService(BluetoothManager::class.java)?.adapter
+            ?: return false
+        return runCatching {
+            isDeviceConnected(adapter.getRemoteDevice(mac))
+        }.getOrDefault(false)
     }
 
     @SuppressLint("MissingPermission")
@@ -333,6 +352,7 @@ object DeviceRepository {
     suspend fun ensureConnected(automatic: Boolean = false): BmapConnection =
         connectMutex.withLock {
             connection?.takeIf { it.isConnected }?.let { return it }
+            val gen = connectGeneration.get()
             // Automatic triggers arrive in bursts (every ACL flap, every
             // advertisement); once a connect has failed, let the dust settle
             // instead of feeding the flap that caused the failure.
@@ -353,6 +373,12 @@ object DeviceRepository {
             _state.value = _state.value.copy(busy = true, lastError = null)
             try {
                 val (transport, link) = openFirstWorkingTransport(device, automatic)
+                // 接続試行中に disconnect() が呼ばれていた場合、開いたばかりのソケットを即閉じる
+                if (connectGeneration.get() != gen) {
+                    runCatching { transport.close() }
+                    _state.value = _state.value.copy(connected = false, busy = false, link = null)
+                    throw BmapException("Disconnected while connecting")
+                }
                 val conn = BmapConnection(transport)
                 connection = conn
                 unsolicitedJob?.cancel()
@@ -367,6 +393,10 @@ object DeviceRepository {
                     .onFailure { Log.w(TAG, "Notification subscribe failed", it) }
                     .getOrDefault(emptyList())
                     .isNotEmpty()
+                if (connectGeneration.get() != gen) {
+                    disconnect(updateCache = false)
+                    throw BmapException("Disconnected while subscribing")
+                }
                 _state.value = _state.value.copy(connected = true, busy = false, link = link)
                 // Push is the mechanism; polling only covers firmware that refuses
                 // the subscription.
@@ -376,16 +406,19 @@ object DeviceRepository {
                 lastConnectFailedAt = 0L
                 conn
             } catch (e: Exception) {
-                lastConnectFailedAt = System.currentTimeMillis()
-                _state.value = _state.value.copy(
-                    connected = false, busy = false, lastError = e.message
-                )
-                persistWidgetCache()
+                if (connectGeneration.get() == gen) {
+                    lastConnectFailedAt = System.currentTimeMillis()
+                    _state.value = _state.value.copy(
+                        connected = false, busy = false, lastError = e.message
+                    )
+                    persistWidgetCache()
+                }
                 throw e
             }
         }
 
     fun disconnect(updateCache: Boolean = true) {
+        connectGeneration.incrementAndGet()
         stopPolling()
         stopLinkWatchdog()
         stopKeepalive()
@@ -588,8 +621,16 @@ object DeviceRepository {
         return adapter.getRemoteDevice(mac).bondState == BluetoothDevice.BOND_BONDED
     }
 
-    private suspend fun isAclUp(): Boolean =
-        isAudioConnected(context, savedDeviceMac())
+    private suspend fun isAclUp(): Boolean {
+        val mac = savedDeviceMac() ?: return false
+        // A2DP接続直後はプロキシ側への反映がワンテンポ遅れることがあるため、
+        // すぐBLEにフォールバックしないよう最大3回確認する
+        repeat(3) { attempt ->
+            if (isAudioConnected(context, mac)) return true
+            if (attempt < 2) delay(200L)
+        }
+        return false
+    }
 
     /**
      * Fallback for devices that refuse the [9.2] notification subscription.
